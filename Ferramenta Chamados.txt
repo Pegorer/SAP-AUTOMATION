@@ -1,0 +1,746 @@
+'===============================================================
+' MÓDULO COMPLETO – SAP IW29/IW22 + LOG VISUAL + RETENTATIVAS
+' Planilha: PAINEL | Colagem a partir de F3
+'===============================================================
+Option Explicit
+
+' ============================
+' PARAMETRIZAÇÃO
+' ============================
+Private Const SYSTEM_NAME As String = "P34"            ' Nome da conexão no SAP Logon (ajuste)
+Private Const IW29_VARIANT As String = "/BR NOTIF2"    ' Variant da IW29
+Private Const IW29_VALID_TO As String = "03.02.2050"   ' dd.mm.yyyy
+Private Const IW22_ORDER_TYPE As String = "BRM1"       ' Tipo de Ordem criada na IW22
+
+' Tentar liberar automaticamente a ordem após criar (IW32)?
+Private Const TRY_AUTO_RELEASE As Boolean = True
+
+Private Const TARGET_SHEET As String = "PAINEL"
+Private Const START_CELL As String = "F3"
+
+' F: Notification | G: Mn.wk.ctr | H: Description | I: Functional location
+Private Const NUM_COLS As Long = 4
+
+' Colunas técnicas do ALV da IW29 (ajuste se seu layout usar outros nomes técnicos)
+Private TECH_FIELDS As Variant
+
+' Caminhos possíveis do SAP Logon (ajuste se necessário)
+Private SAP_LOGON_PATHS As Variant
+
+' ==============================================================
+' 1) IW29 ? Excel (com filtros conforme sua gravação)
+' ==============================================================
+Public Sub IW29_ExtrairChamados()
+    On Error GoTo EH
+    
+    If IsEmpty(TECH_FIELDS) Then TECH_FIELDS = Array("QMNUM", "ARBPL", "QMTXT", "TPLNR")
+    If IsEmpty(SAP_LOGON_PATHS) Then
+        SAP_LOGON_PATHS = Array( _
+            "C:\Program Files (x86)\SAP\FrontEnd\SapGui\saplogon.exe", _
+            "C:\Program Files\SAP\FrontEnd\SapGui\saplogon.exe" _
+        )
+    End If
+    
+    Dim session As Object, grid As Object
+    Set session = EnsureSapAndOpenTransaction("IW29")
+    If session Is Nothing Then Err.Raise 1001, , "Não encontrei/abri sessão SAP ativa."
+    
+    ' ====== Filtros conforme script enviado ======
+    On Error Resume Next
+    session.findById("wnd[0]").maximize
+    On Error GoTo EH
+    
+    ' Reset seleção
+    SetCheck session, "wnd[0]/usr/chkDY_RST", True
+    
+    ' VAWRK (ajuda de valores ? cancelar)
+    PressIfExists session, "wnd[0]/usr/btn%_VAWRK_%_APP_%-VALU_PUSH"
+    If WindowExists(session, "wnd[1]") Then session.findById("wnd[1]").sendVKey 12 ' F12
+    WaitSap session
+    
+    ' ARBPL (múltipla seleção)
+    PressIfExists session, "wnd[0]/usr/btn%_ARBPL_%_APP_%-VALU_PUSH"
+    If WindowExists(session, "wnd[1]") Then
+        PutText session, "wnd[1]/usr/tabsTAB_STRIP/tabpSIVA/ssubSCREEN_HEADER:SAPLALDB:3010/" & _
+                         "tblSAPLALDBSINGLE/ctxtRSCSEL_255-SLOW_I[1,0]", "*-I"
+        PutText session, "wnd[1]/usr/tabsTAB_STRIP/tabpSIVA/ssubSCREEN_HEADER:SAPLALDB:3010/" & _
+                         "tblSAPLALDBSINGLE/ctxtRSCSEL_255-SLOW_I[1,1]", "*-U"
+        PutText session, "wnd[1]/usr/tabsTAB_STRIP/tabpSIVA/ssubSCREEN_HEADER:SAPLALDB:3010/" & _
+                         "tblSAPLALDBSINGLE/ctxtRSCSEL_255-SLOW_I[1,2]", "*CALI*"
+        PutText session, "wnd[1]/usr/tabsTAB_STRIP/tabpSIVA/ssubSCREEN_HEADER:SAPLALDB:3010/" & _
+                         "tblSAPLALDBSINGLE/ctxtRSCSEL_255-SLOW_I[1,3]", "AUTOM*"
+        session.findById("wnd[1]").sendVKey 8 ' Transferir
+    End If
+    WaitSap session
+    
+    ' STAE1 (status = ORAS)
+    PressIfExists session, "wnd[0]/usr/btn%_STAE1_%_APP_%-VALU_PUSH"
+    If WindowExists(session, "wnd[1]") Then
+        PutText session, "wnd[1]/usr/tabsTAB_STRIP/tabpSIVA/ssubSCREEN_HEADER:SAPLALDB:3010/" & _
+                         "tblSAPLALDBSINGLE/ctxtRSCSEL_255-SLOW_I[1,0]", "ORAS"
+        session.findById("wnd[1]").sendVKey 8
+    End If
+    WaitSap session
+    
+    ' Data "Válido até" e Variant
+    PutText session, "wnd[0]/usr/ctxtDATUB", IW29_VALID_TO
+    PutText session, "wnd[0]/usr/ctxtVARIANT", IW29_VARIANT
+    
+    ' Executar (F8)
+    session.findById("wnd[0]").sendVKey 8
+    WaitSap session
+    
+    ' Popup OK (se houver)
+    On Error Resume Next
+    session.findById("wnd[1]/tbar[0]/btn[0]").press
+    On Error GoTo 0
+    WaitSap session
+    ' ====== Fim filtros ======
+    
+    ' ALV
+    Set grid = GetAlvGrid(session)
+    If grid Is Nothing Then Err.Raise 1102, , "Não localizei a ALV (GRID)."
+
+    Dim rowCount As Long: rowCount = CLng(grid.rowCount)
+    If rowCount = 0 Then
+        MsgBox "IW29 não retornou linhas com os filtros aplicados.", vbInformation
+        Exit Sub
+    End If
+    
+    ' Monta matriz e cola a partir de F3
+    Dim dataArr() As Variant
+    ReDim dataArr(1 To rowCount, 1 To NUM_COLS)
+    
+    Dim r As Long
+    For r = 0 To rowCount - 1
+        dataArr(r + 1, 1) = SafeGetCell(grid, r, TECH_FIELDS(0)) ' QMNUM
+        dataArr(r + 1, 2) = SafeGetCell(grid, r, TECH_FIELDS(1)) ' ARBPL
+        dataArr(r + 1, 3) = SafeGetCell(grid, r, TECH_FIELDS(2)) ' QMTXT
+        dataArr(r + 1, 4) = SafeGetCell(grid, r, TECH_FIELDS(3)) ' TPLNR
+    Next r
+    
+    Dim ws As Worksheet, tgt As Range
+    Set ws = ThisWorkbook.Worksheets(TARGET_SHEET)
+    Set tgt = ws.Range(START_CELL).Resize(rowCount, NUM_COLS)
+    tgt.value = dataArr
+    
+    ' Cabeçalhos (opcional)
+    ws.Range("F2").value = "Notification"
+    ws.Range("G2").value = "Mn.wk.ctr"
+    ws.Range("H2").value = "Description"
+    ws.Range("I2").value = "Functional location"
+    
+    MsgBox "IW29: " & rowCount & " linhas coladas em " & TARGET_SHEET & " a partir de " & START_CELL & ".", vbInformation
+    Exit Sub
+
+EH:
+    MsgBox "Erro em IW29_ExtrairChamados: " & Err.Number & " - " & Err.Description, vbCritical
+End Sub
+
+Public Sub IW22_ConverterChamadosEmOrdens()
+    On Error GoTo EH
+    
+    Dim session As Object
+    Set session = EnsureSapAndOpenTransaction("IW22")
+    If session Is Nothing Then Err.Raise 2001, , "Não encontrei/abri sessão SAP ativa."
+    
+    Dim ws As Worksheet
+    Set ws = ThisWorkbook.Worksheets(TARGET_SHEET)
+    
+    Dim startRow As Long: startRow = ws.Range(START_CELL).Row
+    Dim colF As Long: colF = ws.Range(START_CELL).Column
+    Dim lastRow As Long: lastRow = ws.Cells(ws.Rows.Count, colF).End(xlUp).Row
+    If lastRow < startRow Then
+        MsgBox "Não há notificações na coluna F.", vbInformation
+        Exit Sub
+    End If
+    
+    Dim r As Long, notif As String, createdCount As Long
+    For r = startRow To lastRow
+        notif = Trim$(CStr(ws.Cells(r, colF).value))
+        If Len(notif) = 0 Then GoTo NextRow
+        
+        ' Garante IW22 ativa
+        GoToTransaction session, "IW22"
+        
+        ' Preenche notificação
+        PutText session, "wnd[0]/usr/ctxtRIWO00-QMNUM", notif
+        session.findById("wnd[0]").sendVKey 0
+        WaitSap session
+        
+        ' Menu: Notificação ? Funções ? Criar ? Ordem
+        session.findById("wnd[0]/mbar/menu[0]/menu[10]/menu[0]/menu[1]").Select
+        WaitSap session
+        
+        ' Tipo da ordem
+        PutText session, "wnd[1]/usr/ctxtRIWO00-AUART", IW22_ORDER_TYPE
+        session.findById("wnd[1]").sendVKey 0
+        WaitSap session
+        
+        ' Confirmações/avisos iniciais (se houver popup)
+        On Error Resume Next
+        If ElementExists(session, "wnd[1]") Then session.findById("wnd[1]/tbar[0]/btn[0]").press
+        On Error GoTo 0
+        WaitSap session
+        
+        ' >>> NOVO: trata cenário de final de semana (dupla confirmação)
+        HandleDoubleConfirmation session
+        
+        ' Lê status e tenta capturar nº da ordem
+        Dim sTxt As String, sType As String, ordNum As String
+        sTxt = SafeStatusText(session)
+        sType = SafeMessageType(session)
+        ordNum = ParseOrderFromStatus(sTxt)
+        
+        If Len(ordNum) = 0 And (sType = "E" Or sType = "W") Then
+            ' Tenta mais uma confirmação se ainda veio erro/aviso
+            HandleDoubleConfirmation session
+            sTxt = SafeStatusText(session)
+            sType = SafeMessageType(session)
+            ordNum = ParseOrderFromStatus(sTxt)
+        End If
+        
+        ' Grava nº da ordem (J) e status da linha (K)
+        ws.Cells(r, colF + 4).value = IIf(Len(ordNum) > 0, ordNum, "")
+        ws.Cells(r, colF + 5).value = IIf(Len(ordNum) > 0, "OK - ordem criada", "Falha - verificar mensagem: " & sTxt)
+        
+        If Len(ordNum) > 0 Then createdCount = createdCount + 1
+        
+NextRow:
+        DoEvents
+    Next r
+    
+    MsgBox "IW22: ordens criadas para " & createdCount & " notificações.", vbInformation
+    Exit Sub
+
+EH:
+    MsgBox "Erro em IW22_ConverterChamadosEmOrdens: " & Err.Number & " - " & Err.Description, vbCritical
+End Sub
+
+' ==============================================================
+' Limpa F3:M (conteúdo) e reseta cor (No Fill) em F3:I
+' Mantém formatação (bordas, formatos), só remove preenchimento.
+' ==============================================================
+Public Sub LimparF3aM_ComNoFillFI()
+    On Error GoTo EH
+    
+    Dim ws As Worksheet
+    Set ws = ThisWorkbook.Worksheets(TARGET_SHEET)
+    
+    Dim startRow As Long: startRow = ws.Range(START_CELL).Row         ' F3 -> 3
+    Dim colF As Long:    colF = ws.Range(START_CELL).Column           ' F
+    Dim colM As Long:    colM = colF + 7                              ' F..M => +7 colunas
+    
+    ' Encontra a última linha utilizada entre F e M (considera dados tanto em F..I quanto J..M)
+    Dim lastRow As Long
+    lastRow = LastRowInAnyColumn(ws, colF, colM)
+    
+    ' Se não há dados abaixo de F3, mesmo assim faça No Fill em um bloco "utilizável"
+    If lastRow < startRow Then
+        lastRow = startRow + 999    ' bloco padrão de 1000 linhas
+    End If
+    
+    ' 1) Limpa CONTEÚDO de F3:M(lastRow)
+    Dim rngAll As Range
+    Set rngAll = ws.Range(ws.Cells(startRow, colF), ws.Cells(lastRow, colM))
+    rngAll.ClearContents
+    
+    ' 2) Deixa SEM COR (No Fill) apenas F3:I(lastRow)
+    Dim rngNoFill As Range
+    Set rngNoFill = ws.Range(ws.Cells(startRow, colF), ws.Cells(lastRow, colF + NUM_COLS - 1)) ' F..I
+    ApplyNoFillOnly rngNoFill
+    
+    Exit Sub
+
+EH:
+    MsgBox "Erro em LimparF3aM_ComNoFillFI: " & Err.Number & " - " & Err.Description, vbCritical
+End Sub
+
+' --- Helpers ---
+
+' Retorna a maior última linha entre um intervalo de colunas (ex.: F..M)
+Private Function LastRowInAnyColumn(ByVal ws As Worksheet, ByVal colStart As Long, ByVal colEnd As Long) As Long
+    Dim c As Long, lr As Long, mx As Long
+    For c = colStart To colEnd
+        lr = ws.Cells(ws.Rows.Count, c).End(xlUp).Row
+        If lr > mx Then mx = lr
+    Next c
+    If mx < 1 Then mx = 1
+    LastRowInAnyColumn = mx
+End Function
+
+' Remove SOMENTE a cor de preenchimento (No Fill), preservando CF, bordas etc.
+Private Sub ApplyNoFillOnly(ByVal rng As Range)
+    On Error Resume Next
+    rng.Interior.Pattern = xlNone      ' No Fill
+    rng.Interior.TintAndShade = 0
+    ' Não remove FormatConditions aqui (mantém regras/ícones se houver)
+    On Error GoTo 0
+End Sub
+
+' ==============================================================
+' Núcleo de Automação SAP
+' ==============================================================
+Private Function EnsureSapAndOpenTransaction(ByVal tcode As String) As Object
+    Dim session As Object
+    Set session = GetOrStartSapSession()
+    If session Is Nothing Then Exit Function
+    
+    If Not WaitUntilLoggedIn(session, 60) Then
+        MsgBox "Faça login no SAP e rode a macro novamente.", vbExclamation
+        Exit Function
+    End If
+    
+    GoToTransaction session, tcode
+    Set EnsureSapAndOpenTransaction = session
+End Function
+
+Private Function GetOrStartSapSession() As Object
+    On Error GoTo EH
+    Dim app As Object, session As Object, connection As Object
+    
+    Set app = GetSapApplication()
+    If app Is Nothing Then
+        StartSapLogonIfNeeded
+        Set app = GetSapApplication(5)
+        If app Is Nothing Then GoTo EH
+    End If
+    
+    Set session = PickLoggedSession(app)
+    If Not session Is Nothing Then
+        Set GetOrStartSapSession = session
+        Exit Function
+    End If
+    
+    On Error Resume Next
+    Set connection = app.OpenConnection(SYSTEM_NAME, True)
+    On Error GoTo EH
+    If connection Is Nothing Then
+        If app.Children.Count > 0 Then Set connection = app.Children(app.Children.Count - 1)
+    End If
+    If connection Is Nothing Then GoTo EH
+    
+    If connection.Children.Count = 0 Then connection.CreateSession
+    Wait 0.5
+    Set session = connection.Children(0)
+    Set GetOrStartSapSession = session
+    Exit Function
+
+EH:
+    Set GetOrStartSapSession = Nothing
+End Function
+
+Private Function GetSapApplication(Optional ByVal waitSeconds As Double = 0) As Object
+    Dim t As Double: t = Timer
+    Do
+        On Error Resume Next
+        Set GetSapApplication = GetObject("SAPGUI").GetScriptingEngine
+        On Error GoTo 0
+        If Not GetSapApplication Is Nothing Then Exit Function
+        If waitSeconds <= 0 Then Exit Do
+        DoEvents: If Timer - t > waitSeconds Then Exit Do
+        Wait 0.2
+    Loop
+End Function
+
+Private Sub StartSapLogonIfNeeded()
+    Dim i As Long
+    If IsEmpty(SAP_LOGON_PATHS) Then Exit Sub
+    For i = LBound(SAP_LOGON_PATHS) To UBound(SAP_LOGON_PATHS)
+        If Len(Dir$(SAP_LOGON_PATHS(i))) > 0 Then
+            Shell """" & SAP_LOGON_PATHS(i) & """", vbNormalFocus
+            Exit For
+        End If
+    Next i
+End Sub
+
+Private Function PickLoggedSession(ByVal app As Object) As Object
+    On Error Resume Next
+    Dim c As Long, s As Long
+    For c = 0 To app.Children.Count - 1
+        Dim conn As Object: Set conn = app.Children(c)
+        For s = 0 To conn.Children.Count - 1
+            Dim ses As Object: Set ses = conn.Children(s)
+            If LenB(ses.Info.User) > 0 Then
+                Set PickLoggedSession = ses
+                Exit Function
+            End If
+        Next s
+    Next c
+End Function
+
+Private Function WaitUntilLoggedIn(ByVal session As Object, ByVal timeoutSec As Long) As Boolean
+    Dim t As Single: t = Timer
+    Do
+        On Error Resume Next
+        If Not session Is Nothing Then
+            If LenB(session.Info.User) > 0 Then
+                WaitUntilLoggedIn = True
+                Exit Function
+            End If
+        End If
+        On Error GoTo 0
+        If Timer - t >= timeoutSec Then Exit Do
+        Wait 0.2: DoEvents
+    Loop
+End Function
+
+Private Sub GoToTransaction(ByVal session As Object, ByVal tcode As String)
+    On Error Resume Next
+    session.findById("wnd[0]/tbar[0]/okcd").text = "/n" & tcode
+    session.findById("wnd[0]").sendVKey 0
+    On Error GoTo 0
+    WaitSap session
+End Sub
+
+' ==============================================================
+' HELPERs de UI / ALV / Parsing / Esperas
+' ==============================================================
+Private Sub WaitSap(ByVal session As Object)
+    On Error Resume Next
+    Do While session Is Nothing Or session.Busy
+        DoEvents: Wait 0.05
+    Loop
+    Wait 0.2
+End Sub
+
+Private Sub Wait(ByVal seconds As Double)
+    Dim t As Double: t = Timer
+    Do While Timer - t < seconds
+        DoEvents
+    Loop
+End Sub
+
+Private Function GetAlvGrid(ByVal session As Object) As Object
+    On Error Resume Next
+    Set GetAlvGrid = session.findById("wnd[0]/usr/cntlGRID1/shellcont/shell")
+    If GetAlvGrid Is Nothing Then
+        Dim idx As Long
+        For idx = 1 To 5
+            Set GetAlvGrid = session.findById("wnd[0]/usr/cntlGRID" & idx & "/shellcont/shell")
+            If Not GetAlvGrid Is Nothing Then Exit For
+        Next idx
+    End If
+End Function
+
+Private Function SafeGetCell(ByVal grid As Object, ByVal rowIdx As Long, ByVal colTechName As String) As Variant
+    On Error GoTo Fallback
+    SafeGetCell = grid.GetCellValue(rowIdx, colTechName)
+    Exit Function
+Fallback:
+    SafeGetCell = Empty
+End Function
+
+Private Function SafeStatusText(ByVal session As Object) As String
+    On Error Resume Next
+    SafeStatusText = session.findById("wnd[0]/sbar").text
+End Function
+
+Private Function ParseOrderFromStatus(ByVal statusText As String) As String
+    Dim tok As Variant
+    statusText = Replace(statusText, ".", "")
+    statusText = Replace(statusText, ",", "")
+    Dim parts() As String: parts = Split(Trim$(statusText), " ")
+    For Each tok In parts
+        tok = Trim$(CStr(tok))
+        If tok Like "########" Or tok Like String(8, "#") Then
+            ParseOrderFromStatus = tok
+            Exit Function
+        End If
+    Next tok
+End Function
+
+Private Sub PutText(ByVal session As Object, ByVal id As String, ByVal value As String)
+    On Error Resume Next
+    session.findById(id).text = value
+    If InStr(1, id, "/ctxt", vbTextCompare) > 0 Then
+        session.findById(id).caretPosition = Len(value)
+    End If
+    On Error GoTo 0
+End Sub
+
+Private Sub SetCheck(ByVal session As Object, ByVal id As String, ByVal checked As Boolean)
+    On Error Resume Next
+    session.findById(id).Selected = checked
+    On Error GoTo 0
+End Sub
+
+Private Sub PressIfExists(ByVal session As Object, ByVal id As String)
+    On Error Resume Next
+    session.findById(id).press
+    On Error GoTo 0
+End Sub
+
+Private Function WindowExists(ByVal session As Object, ByVal id As String) As Boolean
+    On Error Resume Next
+    Dim o As Object: Set o = session.findById(id)
+    WindowExists = Not o Is Nothing
+    On Error GoTo 0
+End Function
+
+Private Sub ColorizeRow(ByVal ws As Worksheet, ByVal rowIx As Long, ByVal firstCol As Long, ByVal colCount As Long, ByVal rgbColor As Long)
+    With ws.Range(ws.Cells(rowIx, firstCol), ws.Cells(rowIx, firstCol + colCount - 1)).Interior
+        .Pattern = xlSolid
+        .PatternColorIndex = xlAutomatic
+        .Color = rgbColor
+    End With
+End Sub
+
+Private Sub WaitUntilNotBusy(ByVal session As Object, ByVal timeoutSec As Double)
+    Dim t As Double: t = Timer
+    Do
+        On Error Resume Next
+        If session Is Nothing Then Exit Do
+        If Not session.Busy Then Exit Do
+        On Error GoTo 0
+        DoEvents: Wait 0.05
+        If Timer - t > timeoutSec Then Exit Do
+    Loop
+    Wait 0.15
+End Sub
+
+Private Function WaitForStatusTextChange(ByVal session As Object, ByVal prevText As String, ByVal timeoutSec As Double) As String
+    Dim t As Double: t = Timer
+    Do
+        Dim cur As String: cur = SafeStatusText(session)
+        If Len(cur) > 0 And cur <> prevText Then
+            WaitForStatusTextChange = cur
+            Exit Function
+        End If
+        DoEvents: Wait 0.05
+        If Timer - t > timeoutSec Then Exit Do
+    Loop
+End Function
+
+Private Function StatusClassFromText(ByVal statusTxt As String, ByVal orderNum As String) As String
+    If Len(orderNum) > 0 Then
+        ' Mesmo que haja msg "não liberada", o nº existe; tratamos à parte
+        If InStr(1, statusTxt, "liber", vbTextCompare) > 0 Then
+            StatusClassFromText = "NÃO LIBERADA"
+        Else
+            StatusClassFromText = "OK"
+        End If
+        Exit Function
+    End If
+    
+    Dim t As String: t = LCase$(statusTxt)
+    If t Like "*já*ordem*" Or t Like "*existe*ordem*" Or t Like "*existing*order*" Then
+        StatusClassFromText = "JÁ POSSUÍA ORDEM"
+    ElseIf Len(t) = 0 Then
+        StatusClassFromText = "SEM RETORNO"
+    ElseIf t Like "*não*liber*" Or t Like "*not*released*" Then
+        StatusClassFromText = "NÃO LIBERADA"
+    Else
+        StatusClassFromText = "FALHA"
+    End If
+End Function
+
+' ==============================================================
+' FUNÇÕES de criação/Liberação
+' ==============================================================
+
+' Tenta criar a ordem para 1 notificação
+' Retorna: success, orderNum, statusTxt
+Private Function TryCreateOrder( _
+    ByVal session As Object, _
+    ByVal notif As String, _
+    ByVal orderType As String, _
+    ByRef orderNum As String, _
+    ByRef statusTxt As String) As Boolean
+    
+    On Error GoTo CleanFail
+    orderNum = "": statusTxt = ""
+    
+    ' 1) Preenche a notificação e confirma
+    PutText session, "wnd[0]/usr/ctxtRIWO00-QMNUM", notif
+    session.findById("wnd[0]").sendVKey 0
+    WaitUntilNotBusy session, 10
+    
+    ' 2) Menu Criar Ordem
+    On Error Resume Next
+    session.findById("wnd[0]/mbar/menu[0]/menu[10]/menu[0]/menu[1]").Select
+    On Error GoTo CleanFail
+    WaitUntilNotBusy session, 10
+    
+    ' 3) Tipo da ordem
+    If WindowExists(session, "wnd[1]") Then
+        PutText session, "wnd[1]/usr/ctxtRIWO00-AUART", orderType
+        session.findById("wnd[1]").sendVKey 0
+    End If
+    WaitUntilNotBusy session, 10
+    
+    ' 4) Fecha popups informativos (se houver)
+    Dim t As Single: t = Timer
+    Do While WindowExists(session, "wnd[1]") And Timer - t < 3
+        On Error Resume Next
+        session.findById("wnd[1]/tbar[0]/btn[0]").press
+        On Error GoTo 0
+        Wait 0.2
+    Loop
+    
+    ' 5) Aguarda mensagem e parseia nº da ordem
+    Dim prevTxt As String: prevTxt = SafeStatusText(session)
+    statusTxt = WaitForStatusTextChange(session, prevTxt, 8)
+    If Len(statusTxt) = 0 Then statusTxt = SafeStatusText(session)
+    orderNum = ParseOrderFromStatus(statusTxt)
+    
+    TryCreateOrder = (Len(orderNum) > 0)
+    Exit Function
+
+CleanFail:
+    TryCreateOrder = False
+    If Len(statusTxt) = 0 Then statusTxt = SafeStatusText(session)
+End Function
+
+' Libera a ordem no IW32 (best-effort; ajuste se seu menu for diferente)
+Private Function TryReleaseOrder(ByVal session As Object, ByVal orderNum As String, ByRef outMsg As String) As Boolean
+    On Error GoTo Fail
+    
+    ' Ir ao IW32
+    GoToTransaction session, "IW32"
+    PutText session, "wnd[0]/usr/ctxtCAUFVD-AUFNR", orderNum
+    session.findById("wnd[0]").sendVKey 0
+    WaitUntilNotBusy session, 10
+    
+    ' Tentar clicar no botão de "Liberar" (alguns IDs comuns)
+    If Not PressFirstExisting(session, _
+        "wnd[0]/tbar[1]/btn[13]", _          ' ícone Release (comum)
+        "wnd[0]/tbar[1]/btn[16]", _          ' variante
+        "wnd[0]/mbar/menu[0]/menu[3]", _     ' Ordem -> Liberar (PT)
+        "wnd[0]/mbar/menu[0]/menu[6]" _      ' Order -> Release (EN)
+    ) Then
+        outMsg = "Não localizei comando de 'Liberar' no IW32. Ajustar IDs/menu."
+        TryReleaseOrder = False
+        Exit Function
+    End If
+    
+    WaitUntilNotBusy session, 10
+    
+    ' Fechar popups "OK" se aparecerem
+    On Error Resume Next
+    session.findById("wnd[1]/tbar[0]/btn[0]").press
+    On Error GoTo 0
+    WaitUntilNotBusy session, 10
+    
+    Dim s As String: s = SafeStatusText(session)
+    outMsg = s
+    If (InStr(1, s, "liberada", vbTextCompare) > 0) Or (InStr(1, s, "released", vbTextCompare) > 0) Then
+        TryReleaseOrder = True
+    Else
+        TryReleaseOrder = False
+    End If
+    Exit Function
+
+Fail:
+    TryReleaseOrder = False
+    outMsg = SafeStatusText(session)
+End Function
+
+Private Function PressFirstExisting(ByVal session As Object, ParamArray ids() As Variant) As Boolean
+    Dim i As Long
+    On Error Resume Next
+    For i = LBound(ids) To UBound(ids)
+        session.findById(CStr(ids(i))).press
+        If Err.Number = 0 Then
+            PressFirstExisting = True
+            Exit Function
+        End If
+        Err.Clear
+    Next i
+    On Error GoTo 0
+End Function
+
+' ==============================================================
+' (Opcional) Teste rápido de conexão SAP
+' ==============================================================
+Public Sub TestarConexaoSAP()
+    On Error GoTo EH
+    Dim app As Object, session As Object
+    Set app = GetSapApplication()
+    If app Is Nothing Then
+        MsgBox "SAPGUI NÃO encontrado. Tente abrir o SAP Logon.", vbExclamation
+        Exit Sub
+    End If
+    Set session = PickLoggedSession(app)
+    Dim msg As String
+    If session Is Nothing Then
+        msg = "SAPGUI ok, mas sem sessão logada." & vbCrLf & _
+              "Abra uma sessão e faça login."
+    Else
+        msg = "? SAPGUI encontrado." & vbCrLf & _
+              "? Scripting Engine ok." & vbCrLf & _
+              "? Sessão obtida: " & session.Info.SystemName & " / " & session.Info.Client & vbCrLf & _
+              "Transação atual: " & session.Info.Transaction
+    End If
+    MsgBox msg, vbInformation
+    Exit Sub
+EH:
+    MsgBox "Falha no teste de conexão: " & Err.Number & " - " & Err.Description, vbCritical
+End Sub
+' Retorna o tipo da mensagem do status bar: "S" (sucesso), "E" (erro), "W" (aviso), "I" (info)
+Private Function SafeMessageType(ByVal session As Object) As String
+    On Error Resume Next
+    SafeMessageType = session.findById("wnd[0]/sbar").MessageType
+    On Error GoTo 0
+End Function
+
+' Trata a “dupla confirmação”: Enter ? aguarda ? fecha popup/erro ? Enter de novo
+Private Sub HandleDoubleConfirmation(ByVal session As Object)
+    On Error Resume Next
+    
+    ' 1º Enter
+    session.findById("wnd[0]").sendVKey 0
+    WaitSap session
+    
+    ' Fecha popups se surgirem
+    If ElementExists(session, "wnd[1]") Then
+        session.findById("wnd[1]/tbar[0]/btn[0]").press   ' OK
+        WaitSap session
+    End If
+    
+    ' Se veio erro/aviso no status, dá 2º Enter
+    Dim mType As String
+    mType = SafeMessageType(session)
+    If mType = "E" Or mType = "W" Then
+        session.findById("wnd[0]").sendVKey 0
+        WaitSap session
+        ' Popups novamente, se houver
+        If ElementExists(session, "wnd[1]") Then
+            session.findById("wnd[1]/tbar[0]/btn[0]").press
+            WaitSap session
+        End If
+    End If
+    
+    On Error GoTo 0
+End Sub
+
+'--- Helpers: existência/espera de elementos SAP (ADIÇÃO) ---
+Private Function ElementExists(ByVal session As Object, ByVal id As String) As Boolean
+    On Error Resume Next
+    Dim o As Object
+    Set o = session.findById(id)
+    ElementExists = (Err.Number = 0 And Not o Is Nothing)
+    Err.Clear
+    On Error GoTo 0
+End Function
+
+Private Function WaitForElement(ByVal session As Object, ByVal id As String, ByVal timeoutSec As Double) As Boolean
+    Dim t As Double: t = Timer
+    Do
+        If ElementExists(session, id) Then
+            WaitForElement = True
+            Exit Function
+        End If
+        DoEvents
+        ' pequena folga entre tentativas
+        Dim _t As Double: _t = Timer: Do While Timer - _t < 0.05: DoEvents: Loop
+    Loop While Timer - t < timeoutSec
+End Function
+
+Private Function PressIfElementExists(ByVal session As Object, ByVal id As String) As Boolean
+    On Error Resume Next
+    session.findById(id).press
+    PressIfElementExists = (Err.Number = 0)
+    Err.Clear
+    On Error GoTo 0
+End Function
